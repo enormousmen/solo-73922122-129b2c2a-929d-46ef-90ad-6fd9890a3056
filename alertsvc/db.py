@@ -26,7 +26,8 @@ from . import engine
 RETENTION_SAMPLES = 100_000
 DEFAULT_THRESHOLD_MS = 500.0
 DEFAULT_CONSECUTIVE = 3
-SCHEMA_VERSION = 1
+OUTAGE_GAP_SECONDS = 5.0
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -132,6 +133,25 @@ CREATE TABLE IF NOT EXISTS trial_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trial_events_rule ON trial_events (rule_id, id);
+
+-- Probe-reporting outages ("停报").  A segment opens when no new batch has
+-- been ingested for OUTAGE_GAP_SECONDS after the previous batch, and closes
+-- when the next batch lands.  ended_ts IS NULL means the outage is ongoing.
+CREATE TABLE IF NOT EXISTS outages (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_ts       REAL    NOT NULL,
+    ended_ts         REAL,
+    last_sample_id   INTEGER,
+    resume_sample_id INTEGER,
+    detected_by      TEXT    NOT NULL DEFAULT 'background'
+                     CHECK (detected_by IN ('background', 'ingest')),
+    created_at       REAL    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outages_open
+    ON outages (ended_ts) WHERE ended_ts IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_outages_ts ON outages (started_ts DESC, id DESC);
 """
 
 
@@ -164,7 +184,8 @@ def init_db(
     transaction(conn)
     try:
         conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(SCHEMA_VERSION),),
         )
 
@@ -214,6 +235,193 @@ def open_episode(conn: sqlite3.Connection) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM alert_episodes WHERE ended_ts IS NULL ORDER BY id DESC LIMIT 1"
     ).fetchone()
+
+
+# ---------------------------------------------------------------------------
+# Outage (停报) tracking
+# ---------------------------------------------------------------------------
+#
+# ``meta['last_batch_ts']`` is the ingest time of the most recent batch; it is
+# persisted so a restart keeps the original deadline.  An outage segment is
+# opened at ``last_batch_ts + gap`` and closed at the next batch's ingest
+# time.  All three writers (background watcher, ingest backfill, restart
+# catch-up) funnel through the same check-under-write-lock pattern, so a
+# segment is recorded exactly once no matter who registers it first.
+
+
+def _last_batch_ts(conn: sqlite3.Connection) -> float | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'last_batch_ts'").fetchone()
+    if row is None:
+        return None
+    try:
+        return float(row["value"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _set_last_batch_ts(conn: sqlite3.Connection, ts: float) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('last_batch_ts', ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(float(ts)),),
+    )
+
+
+def _open_outage(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM outages WHERE ended_ts IS NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def _outage_dict(row: sqlite3.Row, now: float) -> dict[str, Any]:
+    ended = row["ended_ts"]
+    return {
+        "id": row["id"],
+        "started_ts": row["started_ts"],
+        "ended_ts": ended,
+        "duration_s": round((ended if ended is not None else now) - row["started_ts"], 3),
+        "status": "ongoing" if ended is None else "recovered",
+        "last_sample_id": row["last_sample_id"],
+        "resume_sample_id": row["resume_sample_id"],
+        "detected_by": row["detected_by"],
+    }
+
+
+def _apply_ingest_outage_transition(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    gap: float,
+    prev_last_sample_id: int | None,
+    resume_sample_id: int,
+) -> dict[str, Any] | None:
+    """Close or backfill the outage segment this batch ends.
+
+    Caller owns the transaction.  Returns a description of the transition, or
+    None when the batch arrived within the gap (or no batch was ever recorded
+    before, i.e. the probe was still in the 待探测 state).
+    """
+    prev_ts = _last_batch_ts(conn)
+    open_row = _open_outage(conn)
+    transition: dict[str, Any] | None = None
+    if open_row is not None:
+        # Any incoming batch ends an ongoing outage.
+        conn.execute(
+            "UPDATE outages SET ended_ts = ?, resume_sample_id = ?"
+            " WHERE id = ? AND ended_ts IS NULL",
+            (now, resume_sample_id, open_row["id"]),
+        )
+        transition = {
+            "action": "closed",
+            "id": open_row["id"],
+            "started_ts": open_row["started_ts"],
+            "ended_ts": now,
+        }
+    elif prev_ts is not None and now - prev_ts >= gap:
+        # The deadline passed but nobody registered it (e.g. the process was
+        # down): backfill the whole segment with the original expiry time.
+        started = prev_ts + gap
+        cur = conn.execute(
+            "INSERT INTO outages"
+            " (started_ts, ended_ts, last_sample_id, resume_sample_id, detected_by, created_at)"
+            " VALUES (?, ?, ?, ?, 'ingest', ?)",
+            (started, now, prev_last_sample_id, resume_sample_id, now),
+        )
+        transition = {
+            "action": "backfilled",
+            "id": int(cur.lastrowid),
+            "started_ts": started,
+            "ended_ts": now,
+        }
+    _set_last_batch_ts(conn, now)
+    return transition
+
+
+def register_outage_if_due(
+    conn: sqlite3.Connection,
+    *,
+    now: float | None = None,
+    gap: float = OUTAGE_GAP_SECONDS,
+) -> dict[str, Any] | None:
+    """Open an outage record when the last batch is older than ``gap``.
+
+    Idempotent: an already-open segment is never duplicated, and the recorded
+    start is always the original deadline (``last_batch_ts + gap``), so a
+    restart backfills overdue outages with their true start time.  Returns the
+    created record summary, or None when nothing was due.
+    """
+    now = time.time() if now is None else now
+    prev_ts = _last_batch_ts(conn)
+    if prev_ts is None or now - prev_ts < gap or _open_outage(conn) is not None:
+        return None
+    transaction(conn)
+    try:
+        # Re-check under the write lock: another worker may have ingested a
+        # batch or registered the segment since the cheap pre-check above.
+        prev_ts = _last_batch_ts(conn)
+        if prev_ts is None or now - prev_ts < gap or _open_outage(conn) is not None:
+            conn.execute("ROLLBACK")
+            return None
+        started = prev_ts + gap
+        last_sample_id = runtime_state(conn)["last_sample_id"]
+        cur = conn.execute(
+            "INSERT INTO outages"
+            " (started_ts, ended_ts, last_sample_id, resume_sample_id, detected_by, created_at)"
+            " VALUES (?, NULL, ?, NULL, 'background', ?)",
+            (started, last_sample_id, now),
+        )
+        record_id = int(cur.lastrowid)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return {"id": record_id, "started_ts": started, "ended_ts": None}
+
+
+def outage_status(
+    conn: sqlite3.Connection,
+    gap: float = OUTAGE_GAP_SECONDS,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    last_batch = _last_batch_ts(conn)
+    open_row = _open_outage(conn)
+    if last_batch is None:
+        state = "pending"  # 待探测: no batch has ever been ingested
+    elif open_row is not None or now - last_batch >= gap:
+        state = "outage"  # 停报中
+    else:
+        state = "live"
+    total = conn.execute("SELECT COUNT(*) AS n FROM outages").fetchone()["n"]
+    return {
+        "state": state,
+        "gap_seconds": gap,
+        "last_batch_at": last_batch,
+        "deadline_ts": (last_batch + gap) if last_batch is not None else None,
+        "open": _outage_dict(open_row, now) if open_row is not None else None,
+        "total": total,
+    }
+
+
+def list_outages(
+    conn: sqlite3.Connection,
+    limit: int = 50,
+    offset: int = 0,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    total = conn.execute("SELECT COUNT(*) AS n FROM outages").fetchone()["n"]
+    rows = conn.execute(
+        "SELECT * FROM outages ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)
+    ).fetchall()
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [_outage_dict(r, now) for r in rows],
+    }
 
 
 def rule_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -326,9 +534,14 @@ def ingest_samples(
     now: float | None = None,
     source: str = "probe",
     retention: int = RETENTION_SAMPLES,
+    outage_gap: float = OUTAGE_GAP_SECONDS,
 ) -> list[dict[str, Any]]:
     """Ingest a batch in one transaction, in order, exactly as if reported
     one at a time.  Pruning happens once for the whole batch.
+
+    The batch also ends any ongoing outage segment (or backfills one the
+    background watcher has not registered yet); the alert engine itself only
+    ever sees the real samples.
     """
     now = time.time() if now is None else now
     values = [float(v) for v in durations]
@@ -341,6 +554,7 @@ def ingest_samples(
         if rule is None:  # defensive: never expected after init
             raise RuntimeError("no active rule")
         state_row = runtime_state(conn)
+        prev_last_sample_id = state_row["last_sample_id"]
         state = engine.EngineState(
             consecutive=state_row["consecutive"],
             in_alert=bool(state_row["in_alert"]),
@@ -349,7 +563,7 @@ def ingest_samples(
         rule_dict = rule_to_dict(rule)
         trial_ctx = _load_trial_context(conn)
         results = []
-        last_sample_id = state_row["last_sample_id"]
+        last_sample_id = prev_last_sample_id
         for duration_ms in values:
             result = _ingest_one(
                 conn, rule, rule_dict, state, duration_ms, now, source,
@@ -370,6 +584,13 @@ def ingest_samples(
                 last_sample_id,
                 now,
             ),
+        )
+        _apply_ingest_outage_transition(
+            conn,
+            now=now,
+            gap=outage_gap,
+            prev_last_sample_id=prev_last_sample_id,
+            resume_sample_id=results[0]["sample"]["id"],
         )
         if retention > 0:
             conn.execute(
@@ -992,7 +1213,14 @@ def _episode_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def status(conn: sqlite3.Connection, retention: int = RETENTION_SAMPLES) -> dict[str, Any]:
+def status(
+    conn: sqlite3.Connection,
+    retention: int = RETENTION_SAMPLES,
+    outage_gap: float = OUTAGE_GAP_SECONDS,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    now = time.time() if now is None else now
     rule = active_rule(conn)
     samples = conn.execute(
         "SELECT COUNT(*) AS n, MIN(id) AS first_id, MAX(id) AS last_id,"
@@ -1029,7 +1257,8 @@ def status(conn: sqlite3.Connection, retention: int = RETENTION_SAMPLES) -> dict
         "episodes_total": episodes,
         "events_total": events,
         "trial": trial,
-        "server_time": time.time(),
+        "outage": outage_status(conn, outage_gap, now=now),
+        "server_time": now,
     }
 
 
@@ -1132,7 +1361,7 @@ def reset_demo(
     *,
     now: float | None = None,
 ) -> None:
-    """Destructive demo reset: wipes samples, events, episodes and rules."""
+    """Destructive demo reset: wipes samples, events, episodes, outages and rules."""
     now = time.time() if now is None else now
     transaction(conn)
     try:
@@ -1144,9 +1373,12 @@ def reset_demo(
             "runtime_state",
             "samples",
             "rules",
+            "outages",
         ):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM sqlite_sequence")
+        # Back to the 待探测 state: no batch has ever been ingested.
+        conn.execute("DELETE FROM meta WHERE key = 'last_batch_ts'")
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")

@@ -9,6 +9,8 @@ services:
       DATABASE: /data/alerts.db
       RETENTION: "100000"
       PORT: "8000"
+      OUTAGE_GAP_SECONDS: "5"
+      OUTAGE_CHECK_INTERVAL: "0.5"
     volumes:
       - alert-data:/data
     restart: unless-stopped

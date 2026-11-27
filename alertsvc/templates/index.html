@@ -43,6 +43,10 @@
         <span class="label">告警状态</span>
         <strong id="st-alert" class="pill">—</strong>
       </div>
+      <div class="stat wide">
+        <span class="label">上报状态</span>
+        <strong id="st-report" class="pill">—</strong>
+      </div>
     </div>
     <div class="progressline">
       <div class="progress"><div id="breach-progress"></div></div>
@@ -53,6 +57,8 @@
       <span>已发告警记录 <b id="st-events">0</b></span>
       <span>断连恢复次数 <b id="st-episodes">0</b></span>
       <span>最新样本 ID <b id="st-last-sample">—</b></span>
+      <span>最近一批入库 <b id="st-last-batch">—</b></span>
+      <span>停报记录 <b id="st-outages">0</b> 条</span>
     </div>
   </section>
 
@@ -79,7 +85,20 @@
     <p class="hint">阈值比较为严格大于；单条未超限立即恢复。</p>
   </section>
 
-  <!-- 3. Trial -->
+  <!-- 3. Outages -->
+  <section class="card span-2" id="outage-card">
+    <div class="card-head">
+      <h2>停报记录（探测中断 / 恢复）</h2>
+      <span class="muted">最后一批入库满 <b id="outage-gap-label">5</b> 秒无新样本即停报</span>
+    </div>
+    <div class="table-wrap"><table id="outages-table">
+      <thead><tr><th>#</th><th>开始时间</th><th>恢复时间</th><th>持续</th><th>状态</th><th>登记方式</th><th>中断前样本</th><th>恢复样本</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+    <p class="hint">演示：点「上报一条」后停手 5 秒以上，上报状态变为「停报中」；再上报任意样本即恢复，本表生成一条完整记录。后台看门狗每 0.5 秒核对，无人访问也会按时登记；停报只记录时段，不参与延迟告警判定（告警仍按实收样本）。</p>
+  </section>
+
+  <!-- 4. Trial -->
   <section class="card span-2" id="trial-card">
     <div class="card-head">
       <h2>试算新规则（暂扣，不对外告警）</h2>
@@ -125,7 +144,7 @@
     </div>
   </section>
 
-  <!-- 4. Events -->
+  <!-- 5. Events -->
   <section class="card span-2">
     <div class="card-head">
       <h2>已发告警 / 恢复记录</h2>
@@ -149,7 +168,7 @@
     </div>
   </section>
 
-  <!-- 5. History -->
+  <!-- 6. History -->
   <section class="card">
     <div class="card-head"><h2>规则版本历史</h2></div>
     <div class="table-wrap small"><table id="rules-table">
@@ -158,7 +177,7 @@
     </table></div>
   </section>
 
-  <!-- 6. Recent samples -->
+  <!-- 7. Recent samples -->
   <section class="card">
     <div class="card-head"><h2>最近样本</h2></div>
     <div class="table-wrap small"><table id="samples-table">

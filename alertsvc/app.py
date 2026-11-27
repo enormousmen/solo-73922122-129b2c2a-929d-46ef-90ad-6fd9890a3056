@@ -11,6 +11,7 @@ from typing import Any
 from flask import Flask, g, jsonify, render_template, request
 
 from . import db
+from .watchdog import DEFAULT_CHECK_INTERVAL
 
 MAX_BODY_SAMPLES = 1000
 
@@ -54,6 +55,14 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
         ),
         DEFAULT_THRESHOLD_MS=overrides.get("DEFAULT_THRESHOLD_MS", db.DEFAULT_THRESHOLD_MS),
         DEFAULT_CONSECUTIVE=overrides.get("DEFAULT_CONSECUTIVE", db.DEFAULT_CONSECUTIVE),
+        OUTAGE_GAP_SECONDS=overrides.get(
+            "OUTAGE_GAP_SECONDS",
+            float(os.environ.get("OUTAGE_GAP_SECONDS", db.OUTAGE_GAP_SECONDS)),
+        ),
+        OUTAGE_CHECK_INTERVAL=overrides.get(
+            "OUTAGE_CHECK_INTERVAL",
+            float(os.environ.get("OUTAGE_CHECK_INTERVAL", DEFAULT_CHECK_INTERVAL)),
+        ),
         JSON_SORT_KEYS=False,
     )
 
@@ -138,8 +147,15 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
             now=time.time(),
             source="api",
             retention=app.config["RETENTION"],
+            outage_gap=app.config["OUTAGE_GAP_SECONDS"],
         )
-        return jsonify({"ingested": len(results), "results": results}), 201
+        return jsonify(
+            {
+                "ingested": len(results),
+                "results": results,
+                "outage": db.outage_status(get_db(), app.config["OUTAGE_GAP_SECONDS"]),
+            }
+        ), 201
 
     @app.post("/api/samples/seq")
     def post_sample_sequence():
@@ -157,13 +173,26 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
             now=time.time(),
             source="demo",
             retention=app.config["RETENTION"],
+            outage_gap=app.config["OUTAGE_GAP_SECONDS"],
         )
-        return jsonify({"ingested": len(results), "results": results}), 201
+        return jsonify(
+            {
+                "ingested": len(results),
+                "results": results,
+                "outage": db.outage_status(get_db(), app.config["OUTAGE_GAP_SECONDS"]),
+            }
+        ), 201
 
     # -- reads ------------------------------------------------------------
     @app.get("/api/status")
     def get_status():
-        return jsonify(db.status(get_db(), retention=app.config["RETENTION"]))
+        return jsonify(
+            db.status(
+                get_db(),
+                retention=app.config["RETENTION"],
+                outage_gap=app.config["OUTAGE_GAP_SECONDS"],
+            )
+        )
 
     @app.get("/api/events")
     def get_events():
@@ -176,6 +205,12 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
     def get_samples():
         limit = _int_arg("limit", 50, 1, 500)
         return jsonify({"items": db.list_samples(get_db(), limit=limit)})
+
+    @app.get("/api/outages")
+    def get_outages():
+        limit = _int_arg("limit", 50, 1, 500)
+        offset = _int_arg("offset", 0, 0, 10_000_000)
+        return jsonify(db.list_outages(get_db(), limit=limit, offset=offset))
 
     @app.get("/api/rules")
     def get_rules():
@@ -232,12 +267,14 @@ def create_app(overrides: dict[str, Any] | None = None) -> Flask:
         for i in range(rounds):
             values.extend([120.0 + i * 5, 450.0, 820.0, 900.0, 950.0, 300.0])
         results = db.ingest_samples(
-            conn, values, now=now, source="demo", retention=app.config["RETENTION"]
+            conn, values, now=now, source="demo", retention=app.config["RETENTION"],
+            outage_gap=app.config["OUTAGE_GAP_SECONDS"],
         )
         return jsonify(
             {
                 "ingested": len(results),
                 "issued": [r["event"] for r in results if r["event"]],
+                "outage": db.outage_status(conn, app.config["OUTAGE_GAP_SECONDS"]),
             }
         ), 201
 

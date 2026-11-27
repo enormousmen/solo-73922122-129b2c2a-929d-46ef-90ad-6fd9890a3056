@@ -21,6 +21,14 @@ function fmtNum(n, digits = 0) {
   return Number(n).toLocaleString("zh-CN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+function fmtDur(s) {
+  if (s === null || s === undefined) return "—";
+  if (s < 60) return `${Number(s).toFixed(1)} 秒`;
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return `${m} 分 ${String(r).padStart(2, "0")} 秒`;
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -55,9 +63,34 @@ function setTop(status) {
   dot.classList.toggle("live", !status.state.in_alert);
   lastServerTime = status.server_time;
   const rule = status.active_rule;
+  const outage = status.outage;
+  const outageMark =
+    outage.state === "outage" ? " · 停报中" : outage.state === "pending" ? " · 待探测" : "";
   $("topstatus").textContent =
     `v${rule.version} · ${rule.threshold_ms}ms × ${rule.consecutive} · ` +
-    (status.state.in_alert ? "告警中" : "正常");
+    (status.state.in_alert ? "告警中" : "正常") + outageMark;
+}
+
+let lastOutageState = null;
+function renderOutage(outage) {
+  const pill = $("st-report");
+  const labels = { pending: "待探测", live: "上报中", outage: "停报中" };
+  const classes = { pending: "pill idle", live: "pill ok", outage: "pill bad" };
+  pill.textContent = labels[outage.state] || outage.state;
+  pill.className = classes[outage.state] || "pill";
+
+  $("st-last-batch").textContent = outage.last_batch_at ? fmtTime(outage.last_batch_at) : "—";
+  $("st-outages").textContent = fmtNum(outage.total);
+  $("outage-gap-label").textContent = fmtNum(outage.gap_seconds, outage.gap_seconds % 1 ? 1 : 0);
+
+  if (lastOutageState !== null && outage.state !== lastOutageState) {
+    if (outage.state === "outage") {
+      toast(`探测停报：已满 ${outage.gap_seconds} 秒无新样本`, true);
+    } else if (outage.state === "live" && lastOutageState === "outage") {
+      toast("上报已恢复，停报时段已记录");
+    }
+  }
+  lastOutageState = outage.state;
 }
 
 function renderStatus(status) {
@@ -86,6 +119,8 @@ function renderStatus(status) {
   $("st-events").textContent = fmtNum(status.events_total);
   $("st-episodes").textContent = fmtNum(status.episodes_total);
   $("st-last-sample").textContent = status.samples.last_id ?? "—";
+
+  renderOutage(status.outage);
 
   if (!status.trial && prefilledVersion !== rule.version) {
     // Prefill the trial form from the live rule so the demo starts from a
@@ -227,16 +262,38 @@ async function refreshSamples() {
     .join("");
 }
 
+async function refreshOutages() {
+  const data = await api("/api/outages?limit=30");
+  const tbody = $("outages-table").querySelector("tbody");
+  if (!data.items.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="muted">暂无停报记录</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = data.items
+    .map((o) => {
+      const ongoing = o.ended_ts === null;
+      const state = ongoing
+        ? `<span class="pill bad">停报中</span>`
+        : `<span class="pill ok">已恢复</span>`;
+      const by = o.detected_by === "ingest" ? "上报补记" : "后台登记";
+      return `<tr><td>${o.id}</td><td>${fmtTime(o.started_ts)}</td>` +
+        `<td>${ongoing ? "—" : fmtTime(o.ended_ts)}</td>` +
+        `<td>${fmtDur(o.duration_s)}</td><td>${state}</td><td>${by}</td>` +
+        `<td>${o.last_sample_id ?? "—"}</td><td>${o.resume_sample_id ?? "—"}</td></tr>`;
+    })
+    .join("");
+}
+
 async function refreshAll() {
   await refreshStatus();
-  await Promise.all([refreshEvents(), refreshRules(), refreshSamples()]);
+  await Promise.all([refreshEvents(), refreshRules(), refreshSamples(), refreshOutages()]);
 }
 
 function startPolling() {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
     await refreshStatus();
-    await Promise.all([refreshEvents(), refreshRules(), refreshSamples()]);
+    await Promise.all([refreshEvents(), refreshRules(), refreshSamples(), refreshOutages()]);
   }, POLL_MS);
 }
 
